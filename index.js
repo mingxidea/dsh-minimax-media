@@ -54,6 +54,27 @@ const IMAGE_RATIOS = ['auto', '1:1', '4:3', '3:4', '16:9', '9:16', '3:2', '2:3',
 const VIDEO_RATIOS = ['16:9', '9:16', '1:1', '4:3', '3:4', '21:9']
 const AREAS = ['1K', '2K', '4K']
 
+// 参考图（图片编辑接口 /v1/images/edits）的限制，见官方文档：
+// 1~16 张，JPG/PNG/WEBP/HEIC/HEIF，单文件 ≤ 64 MiB，请求体总量 ≤ 64 MiB。
+const REFERENCE_LIMIT = 16
+const REFERENCE_FILE_MAX_BYTES = 64 * 1024 * 1024
+const REFERENCE_REQUEST_MAX_BYTES = 64 * 1024 * 1024
+const REFERENCE_FORMATS = new Map([
+  ['.png', 'image/png'],
+  ['.jpg', 'image/jpeg'],
+  ['.jpeg', 'image/jpeg'],
+  ['.webp', 'image/webp'],
+  ['.heic', 'image/heic'],
+  ['.heif', 'image/heif'],
+])
+const REFERENCE_EXTENSIONS = new Map([
+  ['image/png', '.png'],
+  ['image/jpeg', '.jpg'],
+  ['image/webp', '.webp'],
+  ['image/heic', '.heic'],
+  ['image/heif', '.heif'],
+])
+
 // 内置规则的最后一层兜底：docs/PROMPT_RULES.md 读不到时才用。
 const FALLBACK_RULES = `你是 AI 提示词工程师。铁律：约束太多会让生成模型摆烂——主动作必须比保留条更响亮；模型对精确数字不敏感，强度用「轻微/明显/极强」这类程度词，只有边界判定类数字（色温 K 值、焦段 mm、比例）才写数值。
 文生图提示词按七段写：①主体与动作状态 ②环境与场景 ③构图与镜头 ④光照与色温 ⑤材质与质感 ⑥画质与风格 ⑦负面排除。
@@ -214,6 +235,7 @@ function resolveRoot(ctx, config, exec) {
     base,
     images: path.join(base, 'images'),
     videos: path.join(base, 'videos'),
+    references: path.join(base, 'references'),
   }
 }
 
@@ -279,11 +301,58 @@ async function downloadFile(url, target, signal) {
 // 生图
 // ---------------------------------------------------------------------------
 
+// 参考图统一成接口要求的形状：{ image_url }。
+// 支持本地路径（读成 data URI）、公网 URL、mm_file:// 引用和现成的 data URI。
+async function toReferenceImage(value) {
+  const input = String(value ?? '').trim()
+  if (input === '') return null
+  if (/^https?:\/\//i.test(input) || /^data:[a-z]+\//i.test(input) || /^mm_file:\/\//i.test(input)) {
+    return { image_url: input, label: input.startsWith('data:') ? '（内联 data URI）' : input }
+  }
+  const absolute = path.resolve(input)
+  const info = await stat(absolute).catch(() => null)
+  if (info === null || !info.isFile()) throw new Error(`参考图不是文件：${absolute}`)
+  const mediaType = REFERENCE_FORMATS.get(path.extname(absolute).toLowerCase())
+  if (mediaType === undefined) {
+    throw new Error(`不支持的参考图格式（JPG/PNG/WEBP/HEIC/HEIF）：${absolute}`)
+  }
+  if (info.size > REFERENCE_FILE_MAX_BYTES) {
+    throw new Error(`参考图超过 64 MiB 单文件上限：${absolute}`)
+  }
+  const buffer = await readFile(absolute)
+  return { image_url: `data:${mediaType};base64,${buffer.toString('base64')}`, label: absolute }
+}
+
+async function resolveReferenceImages(values) {
+  const raw = Array.isArray(values) ? values : values === undefined || values === null ? [] : [values]
+  const list = raw.filter((item) => typeof item === 'string' && item.trim() !== '')
+  if (list.length > REFERENCE_LIMIT) {
+    throw new Error(`参考图最多 ${REFERENCE_LIMIT} 张（当前 ${list.length} 张）`)
+  }
+  const images = []
+  const sources = []
+  let total = 0
+  for (const value of list) {
+    const item = await toReferenceImage(value)
+    if (item === null) continue
+    total += item.image_url.length
+    if (total > REFERENCE_REQUEST_MAX_BYTES) {
+      throw new Error('参考图总量超过 64 MiB（按 Base64 编码后计算），请减少张数或先压小尺寸')
+    }
+    images.push({ image_url: item.image_url })
+    sources.push(item.label)
+  }
+  return { images, sources }
+}
+
 async function generateImages(ctx, runtime, options, exec) {
   const signal = exec?.signal
   const conf = runtime.current()
   const prompt = String(options.prompt ?? '').trim().slice(0, 30000)
   if (prompt === '') throw new Error('prompt 不能为空')
+
+  const references = await resolveReferenceImages(options.images)
+  const usesReference = references.images.length > 0
 
   const payload = {
     model: conf.imageModel,
@@ -292,6 +361,8 @@ async function generateImages(ctx, runtime, options, exec) {
     response_format: 'url',
     output_format: options.outputFormat === 'jpeg' || options.outputFormat === 'webp' ? options.outputFormat : 'png',
   }
+  // 有参考图时走 /v1/images/edits：以这些图作为主体/场景依据生成新图。
+  if (usesReference) payload.images = references.images
 
   const size = typeof options.size === 'string' ? options.size.trim() : ''
   if (size !== '' && size !== 'auto') {
@@ -304,14 +375,15 @@ async function generateImages(ctx, runtime, options, exec) {
   }
 
   // 关闭服务端 Prompt 增强时，比例必须具体（接口硬性要求）。
-  if (options.promptEnhance === false) {
+  // 图片编辑接口始终开启增强，没有 disable_prompt_enhanced 字段，传了会 400。
+  if (options.promptEnhance === false && !usesReference) {
     payload.disable_prompt_enhanced = true
     if (payload.size === 'auto' && payload.aspect_ratio === undefined) payload.aspect_ratio = '16:9'
   }
 
   const result = await requestJson(runtime, {
     method: 'POST',
-    path: '/v1/images/generations',
+    path: usesReference ? '/v1/images/edits' : '/v1/images/generations',
     body: payload,
     signal,
     timeoutMs: conf.requestTimeoutMs,
@@ -359,6 +431,10 @@ async function generateImages(ctx, runtime, options, exec) {
   return {
     model: payload.model,
     prompt,
+    mode: usesReference ? 'edit' : 'generate',
+    referenceCount: references.images.length,
+    references: references.sources,
+    promptEnhanceForced: usesReference,
     aspectRatio: payload.aspect_ratio ?? '',
     area: payload.area ?? '',
     size: payload.size,
@@ -656,9 +732,15 @@ function createTools(ctx, runtime) {
     defineTool({
       name: 'minimax_image_generate',
       description:
-        'Generate images with MiniMax-H3-Image (text-to-image), download them into the workspace, and return local file paths. Set optimize=true to first rewrite the prompt with the bundled prompt-engineering rules, or call minimax_prompt_optimize yourself and pass the finished prompt.',
+        'Generate images with MiniMax-H3-Image, download them into the workspace, and return local file paths. Pass images=[...] to run in reference mode: the call goes to the image-edits endpoint, which keeps the subject/scene of the references (1-16 images, character or style consistency). Set optimize=true to first rewrite the prompt with the bundled prompt-engineering rules, or call minimax_prompt_optimize yourself and pass the finished prompt.',
       parameters: {
-        prompt: { type: 'string', required: true, description: 'Image prompt. Pass the final prompt, or a rough idea when optimize=true.' },
+        prompt: { type: 'string', required: true, description: 'Image prompt. Pass the final prompt, or a rough idea when optimize=true. In reference mode, describe the change you want while referring to the references.' },
+        images: {
+          type: 'array',
+          items: { type: 'string' },
+          description:
+            'Reference images (0-16): absolute file paths, https URLs, or data URIs. When non-empty the call uses /v1/images/edits, so the output keeps the referenced subject. Local files are read and sent inline; JPG/PNG/WEBP/HEIC/HEIF, <=64 MiB per file and <=64 MiB total.',
+        },
         optimize: {
           type: 'boolean',
           description: 'Rewrite prompt with the bundled prompt-engineering rules before generating (uses the configured model). Defaults to false.',
@@ -673,7 +755,7 @@ function createTools(ctx, runtime) {
         prompt_enhance: {
           type: 'boolean',
           description:
-            'Keep the server-side prompt enhancer on. Defaults to true, or false when optimize=true so the optimized prompt is sent verbatim.',
+            'Keep the server-side prompt enhancer on. Defaults to true, or false when optimize=true so the optimized prompt is sent verbatim. Ignored in reference mode: the image-edits endpoint always enhances the prompt.',
         },
         output_dir: { type: 'string', description: 'Absolute output directory. Defaults to <workspace>/minimax-artifacts/images.' },
       },
@@ -705,6 +787,7 @@ function createTools(ctx, runtime) {
           runtime,
           {
             prompt,
+            images: args.images,
             aspectRatio: args.aspect_ratio,
             area: args.area,
             size: args.size,
@@ -719,6 +802,9 @@ function createTools(ctx, runtime) {
         return {
           ok: true,
           model: result.model,
+          mode: result.mode,
+          referenceCount: result.referenceCount,
+          references: result.references,
           prompt: result.prompt,
           optimizedPrompt: optimized?.prompt ?? null,
           optimizeSource: optimized?.source ?? null,
@@ -977,6 +1063,39 @@ function registerRoutes(ctx, runtime) {
     }
   })
 
+  // 面板选本地图片 → 存到输出目录下的 references/，返回绝对路径给生成接口用。
+  route('/reference', async (req, res) => {
+    if (req.method !== 'POST') return sendJson(res, 405, { error: 'method not allowed' })
+    try {
+      const body = await readJsonBody(req, 96 * 1024 * 1024)
+      const dataUrl = String(body.dataUrl ?? '').trim()
+      const match = /^data:(image\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$/i.exec(dataUrl)
+      if (match === null) return sendJson(res, 400, { error: '参考图需要是 image/* 的 base64 data URI' })
+      const mediaType = match[1].toLowerCase()
+      const ext = REFERENCE_EXTENSIONS.get(mediaType)
+      if (ext === undefined) return sendJson(res, 400, { error: `不支持的图片类型：${mediaType}` })
+      const buffer = Buffer.from(match[2].replace(/\s+/g, ''), 'base64')
+      if (buffer.length === 0) return sendJson(res, 400, { error: '参考图内容为空' })
+      if (buffer.length > REFERENCE_FILE_MAX_BYTES) return sendJson(res, 400, { error: '参考图超过 64 MiB 上限' })
+      const root = resolveRoot(ctx, runtime.current())
+      await ensureDir(root.references)
+      const file = path.join(root.references, `${timestamp()}-${Math.random().toString(36).slice(2, 7)}${ext}`)
+      await writeFile(file, buffer)
+      sendJson(res, 200, {
+        ok: true,
+        path: file,
+        name:
+          typeof body.name === 'string' && body.name.trim() !== ''
+            ? body.name.trim().slice(0, 120)
+            : path.basename(file),
+        bytes: buffer.length,
+        mediaUrl: `${API_PREFIX}/file?path=${encodeURIComponent(path.relative(root.base, file))}`,
+      })
+    } catch (error) {
+      sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) })
+    }
+  })
+
   route('/image', async (req, res) => {
     if (req.method !== 'POST') return sendJson(res, 405, { error: 'method not allowed' })
     try {
@@ -993,6 +1112,7 @@ function registerRoutes(ctx, runtime) {
       }
       const result = await generateImages(ctx, runtime, {
         prompt,
+        images: body.images,
         aspectRatio: body.aspectRatio,
         area: body.area,
         size: body.size,
@@ -1010,6 +1130,9 @@ function registerRoutes(ctx, runtime) {
       sendJson(res, 200, {
         ok: true,
         model: result.model,
+        mode: result.mode,
+        referenceCount: result.referenceCount,
+        references: result.references,
         prompt: result.prompt,
         optimizedPrompt: optimized?.prompt ?? null,
         optimizeSource: optimized?.source ?? null,
@@ -1121,6 +1244,8 @@ export function apply(ctx, config) {
 export const internals = {
   compilePrompt,
   generateImages,
+  resolveReferenceImages,
+  toReferenceImage,
   createVideoTask,
   optimizePrompt,
   resolveRoot,

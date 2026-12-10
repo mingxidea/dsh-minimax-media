@@ -10,6 +10,8 @@ window.__ModuleLoader__.load({
     const IMAGE_RATIOS = ['auto', '1:1', '4:3', '3:4', '16:9', '9:16', '3:2', '2:3', '21:9']
     const VIDEO_RATIOS = ['16:9', '9:16', '1:1', '4:3', '3:4', '21:9']
     const AREAS = ['1K', '2K', '4K']
+    const REF_LIMIT = 16
+    const REF_FILE_MAX = 64 * 1024 * 1024
 
     async function request(path, options) {
       const init = { cache: 'no-store', ...options }
@@ -27,6 +29,15 @@ window.__ModuleLoader__.load({
       }
       if (!response.ok) throw new Error(data?.error || `请求失败（HTTP ${response.status}）`)
       return data
+    }
+
+    function readAsDataUrl(file) {
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader()
+        reader.onload = () => resolve(String(reader.result ?? ''))
+        reader.onerror = () => reject(new Error('读取图片失败'))
+        reader.readAsDataURL(file)
+      })
     }
 
     const STYLE = `
@@ -72,6 +83,13 @@ window.__ModuleLoader__.load({
 .mmx-kv span:last-child { text-align: right; word-break: break-all; }
 .mmx-sep { height: 1px; margin: 14px 0; background: var(--dsw-alias-border-l1); }
 .mmx-status { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--dsw-alias-label-secondary); }
+.mmx-ref-grid { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.mmx-ref { position: relative; width: 72px; height: 72px; border-radius: 8px; overflow: hidden; border: 1px solid var(--dsw-alias-border-l1); background: var(--dsw-alias-bg-base); }
+.mmx-ref img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.mmx-ref-x { position: absolute; top: 2px; right: 2px; width: 18px; height: 18px; padding: 0; border: none; border-radius: 50%; cursor: pointer; font-size: 11px; line-height: 1; color: #fff; background: rgba(0,0,0,.55); }
+.mmx-ref-add { display: inline-flex; align-items: center; justify-content: center; width: 72px; height: 72px; box-sizing: border-box; border-radius: 8px; border: 1px dashed var(--dsw-alias-border-l2); color: var(--dsw-alias-label-secondary); font-size: 11.5px; text-align: center; cursor: pointer; }
+.mmx-ref-add:hover { border-color: var(--dsw-alias-brand-primary); color: var(--dsw-alias-label-primary); }
+.mmx-ref-add.busy { opacity: .6; pointer-events: none; }
 `
 
     function Icon(props) {
@@ -143,6 +161,8 @@ window.__ModuleLoader__.load({
       const [area, setArea] = React.useState('2K')
       const [count, setCount] = React.useState(1)
       const [verbatim, setVerbatim] = React.useState(false)
+      const [refs, setRefs] = React.useState([])
+      const [refBusy, setRefBusy] = React.useState(false)
 
       const [busy, setBusy] = React.useState(false)
       const [error, setError] = React.useState('')
@@ -252,6 +272,48 @@ window.__ModuleLoader__.load({
         }
       }
 
+      async function addReferenceFiles(fileList) {
+        const files = Array.from(fileList ?? [])
+        if (files.length === 0) return
+        const room = REF_LIMIT - refs.length
+        if (room <= 0) {
+          setError(`参考图最多 ${REF_LIMIT} 张，先移除几张再加。`)
+          return
+        }
+        setRefBusy(true)
+        setError('')
+        try {
+          const added = []
+          const skipped = []
+          for (const file of files.slice(0, room)) {
+            if (!/^image\/(png|jpeg|webp|heic|heif)$/i.test(file.type)) {
+              skipped.push(`${file.name}（格式不支持）`)
+              continue
+            }
+            if (file.size > REF_FILE_MAX) {
+              skipped.push(`${file.name}（超过 64 MiB）`)
+              continue
+            }
+            const dataUrl = await readAsDataUrl(file)
+            const saved = await request('/reference', { method: 'POST', body: { name: file.name, dataUrl } })
+            added.push({ path: saved.path, mediaUrl: saved.mediaUrl, name: saved.name || file.name })
+          }
+          if (added.length > 0) setRefs((prev) => [...prev, ...added].slice(0, REF_LIMIT))
+          const notes = []
+          if (skipped.length > 0) notes.push(`已跳过：${skipped.join('、')}`)
+          if (files.length > room) notes.push(`参考图最多 ${REF_LIMIT} 张，只加了前 ${room} 张。`)
+          if (notes.length > 0) setError(notes.join(' '))
+        } catch (cause) {
+          setError(cause instanceof Error ? cause.message : String(cause))
+        } finally {
+          setRefBusy(false)
+        }
+      }
+
+      function removeReference(index) {
+        setRefs((prev) => prev.filter((_, position) => position !== index))
+      }
+
       async function generateImage() {
         if (prompt.trim() === '') {
           setError('提示词不能为空。')
@@ -269,6 +331,7 @@ window.__ModuleLoader__.load({
               area,
               n: count,
               promptEnhance: !verbatim,
+              images: refs.map((item) => item.path),
             },
           })
           setImages(result.files || [])
@@ -446,6 +509,51 @@ window.__ModuleLoader__.load({
                   h(
                     'div',
                     { className: 'mmx-row' },
+                    h(
+                      Field,
+                      {
+                        label: `参考图（${refs.length}/${REF_LIMIT}）`,
+                        hint: '0 张 = 文生图；≥1 张 = 走图片编辑接口，按参考图保持人物与场景（JPG/PNG/WEBP/HEIC/HEIF，单张 ≤64 MiB）。',
+                      },
+                      h(
+                        'div',
+                        { className: 'mmx-ref-grid' },
+                        refs.map((item, index) =>
+                          h(
+                            'div',
+                            { className: 'mmx-ref', key: item.path },
+                            h('img', { src: item.mediaUrl, alt: item.name }),
+                            h(
+                              'button',
+                              { className: 'mmx-ref-x', type: 'button', title: '移除', onClick: () => removeReference(index) },
+                              '×',
+                            ),
+                          ),
+                        ),
+                        refs.length < REF_LIMIT
+                          ? h(
+                              'label',
+                              { className: refBusy ? 'mmx-ref-add busy' : 'mmx-ref-add' },
+                              refBusy ? '上传中…' : '＋ 加图',
+                              h('input', {
+                                type: 'file',
+                                accept: 'image/png,image/jpeg,image/webp,image/heic,image/heif',
+                                multiple: true,
+                                style: { display: 'none' },
+                                onChange: (event) => {
+                                  addReferenceFiles(event.target.files)
+                                  event.target.value = ''
+                                },
+                              }),
+                            )
+                          : null,
+                      ),
+                    ),
+                  ),
+                  h('div', { className: 'mmx-sep' }),
+                  h(
+                    'div',
+                    { className: 'mmx-row' },
                     h(Field, { label: '画幅比例（size=auto 时生效）' }, h(Chips, { options: IMAGE_RATIOS, value: ratio, onChange: setRatio })),
                   ),
                   h(
@@ -471,9 +579,17 @@ window.__ModuleLoader__.load({
                     ),
                     h(
                       'label',
-                      { className: 'mmx-status', style: { flex: '1 1 200px', cursor: 'pointer', paddingBottom: '8px' } },
-                      h('input', { type: 'checkbox', checked: verbatim, onChange: (event) => setVerbatim(event.target.checked) }),
-                      ' 直出（关闭服务端 Prompt 增强）',
+                      {
+                        className: 'mmx-status',
+                        style: { flex: '1 1 200px', cursor: refs.length > 0 ? 'default' : 'pointer', paddingBottom: '8px' },
+                      },
+                      h('input', {
+                        type: 'checkbox',
+                        checked: refs.length > 0 ? false : verbatim,
+                        disabled: refs.length > 0,
+                        onChange: (event) => setVerbatim(event.target.checked),
+                      }),
+                      refs.length > 0 ? ' 参考图模式：服务端增强始终开启' : ' 直出（关闭服务端 Prompt 增强）',
                     ),
                   ),
                 )
@@ -534,7 +650,9 @@ window.__ModuleLoader__.load({
                 busy
                   ? '提交中…'
                   : tab === 'image'
-                    ? `生成 ${count} 张图片`
+                    ? refs.length > 0
+                      ? `按参考图生成 ${count} 张`
+                      : `生成 ${count} 张图片`
                     : task !== null && task.status !== 'failed' && task.status !== 'cancelled' && video === null
                       ? `生成中（${task.status}）`
                       : '生成视频',
