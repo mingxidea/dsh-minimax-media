@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "MiniMax Studio",
+    "description": "Generates images with MiniMax-H3-Image and videos with MiniMax-H3 from a sidebar panel, and exposes the same operations to the agent as tools. Prompts can be sent as written or rewritten first with the bundled prompt-engineering rules.",
+    "detail": "docs/DETAIL.md"
+  }
+}

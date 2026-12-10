@@ -1,0 +1,22 @@
+# dsh-minimax-media 的 bundle patch。
+#
+# `dsh.bundle.patch` 指向本文件：loader 会把这里的行并入 profile 的组合树。
+# config 是整行替换而不是深合并；下面写的是默认值，改动请在你自己的 profile
+# 的 cordis.patch.yml 里按 id: minimax-media 覆盖。
+#
+# 注意：这里不写 apiKey。API Key 属于本机凭据，只应保存在你自己的 profile 配置里
+# （面板点「保存设置」时写入），不要提交到仓库。
+- insert:
+    - id: minimax-media
+      name: dsh-minimax-media
+      config:
+        region: cn
+        imageModel: MiniMax-H3-Image
+        videoModel: MiniMax-H3
+        outputDir: ''
+        rulesPath: ''
+        optimizeProvider: ''
+        optimizeModel: ''
+        requestTimeoutMs: 600000
+        videoTimeoutMs: 900000
+        pollIntervalMs: 5000

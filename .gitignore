@@ -1,0 +1,17 @@
+# 依赖与产物
+node_modules/
+minimax-artifacts/
+
+# 本机配置与密钥（绝不提交）
+.env
+.env.*
+*.local.json
+cordis.local.yml
+secrets*.json
+
+# 编辑器与系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.log

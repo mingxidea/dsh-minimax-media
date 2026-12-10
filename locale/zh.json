@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "MiniMax 创作台",
+    "description": "在侧栏面板里用 MiniMax-H3-Image 生图、用 MiniMax-H3 生视频，同时把同样的操作开放给 Agent 当工具调用。提示词可以直接发送，也可以先按内置的提示词工程规范改写。",
+    "detail": "docs/DETAIL.md"
+  }
+}
